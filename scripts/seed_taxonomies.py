@@ -69,6 +69,10 @@ with open(os.path.join(SEED, "00_schema.sql"), "w") as f:
 CREATE TABLE IF NOT EXISTS dcb(numero TEXT, nome TEXT NOT NULL, nome_norm TEXT NOT NULL);
 CREATE VIRTUAL TABLE IF NOT EXISTS cid10_fts USING fts5(code UNINDEXED, descricao_norm);
 CREATE VIRTUAL TABLE IF NOT EXISTS dcb_fts USING fts5(numero UNINDEXED, nome_norm);
+DELETE FROM cid10;
+DELETE FROM dcb;
+DELETE FROM cid10_fts;
+DELETE FROM dcb_fts;
 """)
 
 write_batches("cid10", cid_rows,

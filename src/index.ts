@@ -247,10 +247,12 @@ async function processJob(env: Env, id: string, audioUrl: string, p: TranscribeP
     // Etapa 2 do pipeline: normalização da transcrição (Grok 4.3). Persiste-se
     // APENAS a versão normalizada; se a normalização falhar, mantém-se a bruta.
     let text = rawText;
-    try {
-      text = await normalizeTranscript(env, rawText);
-    } catch (err) {
-      console.error(`normalizeTranscript ${id}: ${err}`);
+    if (rawText.trim()) {
+      try {
+        text = await normalizeTranscript(env, rawText);
+      } catch (err) {
+        console.error(`normalizeTranscript ${id}: ${err}`);
+      }
     }
 
     await env.DB.prepare(
@@ -301,6 +303,13 @@ async function processClinical(
   )
     .bind(noteId, transcriptionId, env.GROK_MODEL, reasoningEffort ?? env.REASONING_EFFORT)
     .run();
+  if (!normalizedText.trim()) {
+    // áudio sem fala: nota vazia, sem gastar chamada de LLM
+    await env.DB.prepare(
+      `UPDATE clinical_notes SET status='done', cid='[]', medications='[]' WHERE id=?`
+    ).bind(noteId).run();
+    return;
+  }
   try {
     const doc = await extractClinical(env, normalizedText, reasoningEffort);
     const cid = await Promise.all(

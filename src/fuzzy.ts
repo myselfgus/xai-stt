@@ -74,13 +74,17 @@ export function tokenSortRatio(a: string, b: string): number {
 
 /**
  * Composição estilo WRatio:
- * - normaliza ambos e remove tokens contendo dígitos (dosagens "50mg", "500");
+ * - normaliza ambos e remove tokens de dosagem ("50mg", "10ml", "0,9%"),
+ *   preservando alfanuméricos clínicos ("b12", "b6");
  * - max(ratio, tokenSortRatio, partialRatio*0.9 quando comprimentos
  *   diferem por fator > 1.5). Retorna 0-100.
  */
 export function wRatio(a: string, b: string): number {
   const clean = (s: string) =>
-    normalize(s).split(" ").filter((t) => t && !/\d/.test(t)).join(" ");
+    normalize(s)
+      .split(" ")
+      .filter((t) => t && !/^\d+([.,]\d+)?(mg|mcg|g|kg|ml|l|ui|%)?$/i.test(t) && !/^(mg|mcg|g|kg|ml|l|ui)$/i.test(t))
+      .join(" ");
   const x = clean(a);
   const y = clean(b);
   if (!x || !y) return 0;

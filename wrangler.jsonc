@@ -1,0 +1,27 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "xai-stt",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-06-01",
+  "observability": { "enabled": true },
+  "vars": {
+    "CF_ACCOUNT_ID": "1a481f7cdb7027c30174a692c89cbda1",
+    "GATEWAY_ID": "voither",
+    "BUCKET_NAME": "xai-stt-audio",
+    "DEFAULT_LANGUAGE": "pt"
+  },
+  "r2_buckets": [
+    { "binding": "AUDIO", "bucket_name": "xai-stt-audio" }
+  ],
+  "d1_databases": [
+    { "binding": "DB", "database_name": "xai-stt", "database_id": "1f0d2d0d-53c9-4d74-a3dc-7d94b126c681" }
+  ],
+  "queues": {
+    "producers": [
+      { "binding": "QUEUE", "queue": "xai-stt-events" }
+    ],
+    "consumers": [
+      { "queue": "xai-stt-events", "max_batch_size": 1, "max_concurrency": 250, "max_retries": 5 }
+    ]
+  }
+}

@@ -256,20 +256,23 @@ async function processJob(env: Env, id: string, audioUrl: string, p: TranscribeP
     }
 
     await env.DB.prepare(
-      `UPDATE transcriptions SET status='done', updated_at=datetime('now'), duration_sec=?, text=?, segments=?, raw=? WHERE id=?`
+      `UPDATE transcriptions SET status='done', updated_at=datetime('now'), duration_sec=?, text=?, raw=? WHERE id=?`
     )
-      .bind(raw.duration ?? null, text, JSON.stringify(segments), JSON.stringify(raw), id)
+      .bind(raw.duration ?? null, text, JSON.stringify(raw), id)
       .run();
     if (audioKey) {
+      // sem timestamps/segments: apenas a transcrição normalizada + metadados
       await saveOutputs(env, audioKey, text, {
         id,
         audio_key: audioKey,
         language: raw.language ?? p.language,
         duration_sec: raw.duration ?? null,
+        diarize: p.diarize,
+        filler_words: p.filler_words,
+        keyterms: p.keyterms,
+        model_stt: "grok-stt",
+        model_normalization: env.GROK_MODEL,
         text,
-        segments,
-        words: raw.words ?? null,
-        channels: raw.channels ?? null,
       });
     }
 
@@ -339,23 +342,35 @@ async function processClinical(
       .run();
     if (audioKey) {
       const base = (audioKey.split("/").pop() ?? audioKey).replace(/\.[A-Za-z0-9]{1,5}$/, "");
-      const meta = {
-        id: noteId,
-        transcription_id: transcriptionId,
-        model: env.GROK_MODEL,
-        reasoning_effort: reasoningEffort ?? env.REASONING_EFFORT,
-        doctor_name: doc.doctor_name,
-        patient_name: doc.patient_name,
-      };
-      const putJson = (name: string, body: unknown) =>
-        env.AUDIO.put(`transcripts/${base}/${base}.${name}.json`, JSON.stringify(body, null, 2), {
-          httpMetadata: { contentType: "application/json; charset=utf-8" },
+      const header =
+        `Paciente: ${doc.patient_name ?? "—"}\nMédico(a): ${doc.doctor_name ?? "—"}\n` +
+        `Modelo: ${env.GROK_MODEL} (reasoning: ${reasoningEffort ?? env.REASONING_EFFORT})\nNota: ${noteId}\n`;
+      const fmtMatches = (ms: { code: string; name: string; score: number }[]) =>
+        ms.length ? ms.map((m) => `${m.code ? m.code + " " : ""}${m.name} (${m.score})`).join("; ") : "sem correspondência";
+      const soapTxt =
+        `NOTA SOAP\n${header}\n` +
+        `S — Subjetivo:\n${doc.soap.subjective || "—"}\n\n` +
+        `O — Objetivo:\n${doc.soap.objective || "—"}\n\n` +
+        `A — Avaliação:\n${doc.soap.assessment || "—"}\n\n` +
+        `P — Plano:\n${doc.soap.plan || "—"}\n\n` +
+        `Suspeitas diagnósticas (CID-10):\n` +
+        (cid.length ? cid.map((c) => `- ${c.suspicion} → ${fmtMatches(c.matches)}`).join("\n") : "- nenhuma declarada") +
+        `\n\nMedicações (DCB):\n` +
+        (medications.length
+          ? medications.map((m) => `- ${m.substance}${m.dosage ? " " + m.dosage : ""}${m.route ? " (" + m.route + ")" : ""} → ${fmtMatches(m.matches)}`).join("\n")
+          : "- nenhuma declarada") +
+        "\n";
+      const birpTxt =
+        `NOTA BIRP\n${header}\n` +
+        `B — Comportamento:\n${doc.birp.behavior || "—"}\n\n` +
+        `I — Intervenção:\n${doc.birp.intervention || "—"}\n\n` +
+        `R — Resposta:\n${doc.birp.response || "—"}\n\n` +
+        `P — Plano:\n${doc.birp.plan || "—"}\n`;
+      const putTxt = (name: string, body: string) =>
+        env.AUDIO.put(`transcripts/${base}/${base}.${name}.txt`, body, {
+          httpMetadata: { contentType: "text/plain; charset=utf-8" },
         });
-      // SOAP e BIRP em arquivos separados
-      await Promise.all([
-        putJson("soap", { ...meta, soap: doc.soap, cid, medications }),
-        putJson("birp", { ...meta, birp: doc.birp }),
-      ]);
+      await Promise.all([putTxt("soap", soapTxt), putTxt("birp", birpTxt)]);
     }
   } catch (err) {
     await env.DB.prepare(`UPDATE clinical_notes SET status='error', error=? WHERE id=?`)
@@ -509,7 +524,7 @@ export default {
         const { transcriptionId, reasoning_effort, renormalize } = msg.body.clinical;
         try {
           const row = await env.DB.prepare(
-            `SELECT text, segments, audio_key, language, duration_sec FROM transcriptions WHERE id=?`
+            `SELECT text, audio_key, language, duration_sec FROM transcriptions WHERE id=?`
           ).bind(transcriptionId).first<any>();
           if (row?.text) {
             let text: string = row.text;
@@ -525,8 +540,8 @@ export default {
                   audio_key: row.audio_key,
                   language: row.language,
                   duration_sec: row.duration_sec,
+                  model_normalization: env.GROK_MODEL,
                   text,
-                  segments: row.segments ? JSON.parse(row.segments) : [],
                 });
               }
             }
@@ -602,7 +617,6 @@ function present(row: any, includeRaw = false): any {
     diarize: !!row.diarize,
     duration_sec: row.duration_sec,
     text: row.text,
-    segments: row.segments ? JSON.parse(row.segments) : null,
     error: row.error,
     ...(includeRaw && row.raw ? { raw: JSON.parse(row.raw) } : {}),
   };

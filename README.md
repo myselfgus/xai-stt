@@ -50,9 +50,9 @@ Fluxo fixo do pipeline: **STT → normalização da transcrição → estrutura�
 
 Saídas por áudio em `transcripts/<nome>/`:
 - `<nome>.txt` — transcrição **normalizada** (única persistida; a bruta fica em `raw` no D1)
-- `<nome>.json` — texto normalizado + segments/words com timestamps
-- `<nome>.soap.json` — SOAP + cid_candidates (códigos CID-10) + medicamentos (DCB)
-- `<nome>.birp.json` — BIRP (arquivo separado)
+- `<nome>.json` — transcrição normalizada + metadados/tags (idioma, duração, modelos, keyterms) — sem timestamps
+- `<nome>.soap.txt` — nota SOAP legível + suspeitas com CID-10 + medicações com DCB
+- `<nome>.birp.txt` — nota BIRP legível (arquivo separado)
 - D1: `transcriptions` (texto normalizado) e `clinical_notes` (SOAP/BIRP/CID/meds em JSON)
 
 Endpoints adicionais:

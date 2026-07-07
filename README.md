@@ -33,6 +33,33 @@ Notas de robustez:
   sem passar pela RAM.
 - Presigned GET com validade de 6 h; nomes de arquivo com espaços/acentos suportados (SigV4 manual).
 
+## Camada clínica (XAIMed): transcrição normalizada anotada + CID-10/DCB
+
+Fluxo fixo do pipeline: **STT → anotação (uma chamada Grok 4.3)**. Sem SOAP/BIRP.
+
+1. **Anotação** (Grok 4.3, structured outputs `strict`, `reasoning_effort` configurável,
+   `max_completion_tokens` 1M): produz a transcrição normalizada **integral** (correções
+   fonéticas/terminológicas, dosagens ITN, sem alterar conteúdo nem remover paralinguagem),
+   identifica papéis rotulando os turnos como `[Médico]`/`[Paciente]`, extrai nomes de
+   profissional/paciente, e lista medicações citadas e suspeitas diagnósticas.
+   Guardrail anti-alucinação: ausente → null. Sem temperature/penalties/stop (400 na xAI).
+2. **Normalização taxonômica** no D1 (FTS5/BM25 + fuzzy wRatio em TS, [src/taxonomy.ts](src/taxonomy.ts)):
+   suspeitas → **CID-10 DATASUS** (14.233 códigos) e substâncias → **DCB/Anvisa** (5.805).
+   Seed: `python3 scripts/seed_taxonomies.py` + `wrangler d1 execute` (lotes em `scripts/seed/`).
+
+Saída por áudio — **um único arquivo, sem JSON no bucket**:
+- `transcripts/<nome>/<nome>.txt` — cabeçalho de metadados (áudio, idioma, duração, modelos,
+  profissional e paciente identificados) + MEDICAÇÕES CITADAS com matches DCB + CIDs POSSÍVEIS
+  com códigos CID-10 + a transcrição normalizada integral (`[Médico]`/`[Paciente]`).
+- D1: `transcriptions.text` (transcrição normalizada), `raw` (JSON bruto do STT, auditoria)
+  e `clinical_notes` (profissional/paciente/CIDs/medicações estruturados, consultáveis via API).
+
+Endpoints adicionais:
+- `POST /v1/normalize/:transcriptionId` — refaz a anotação sobre o texto salvo
+  (body: `{reasoning_effort?}`)
+- `GET /v1/transcriptions/:id` — inclui a nota clínica (`clinical`)
+- `GET /v1/taxonomies/search?type=cid|dcb&q=...` — debug das buscas
+
 ## Fluxo
 
 O binário **nunca** passa pela RAM do Worker (limite de 128 MB): o áudio vai direto

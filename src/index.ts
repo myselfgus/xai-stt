@@ -9,8 +9,8 @@
  *  3. GET  /v1/transcriptions/:id → resultado persistido no D1 (texto + segmentos diarizados)
  */
 
-import { normalizeTranscript, extractClinical } from "./clinical";
-import { matchCid, matchDcb } from "./taxonomy";
+import { annotateTranscript, type AnnotatedTranscript } from "./clinical";
+import { matchCid, matchDcb, type TaxonomyMatch } from "./taxonomy";
 
 export interface Env {
   AUDIO: R2Bucket;
@@ -209,19 +209,46 @@ async function callXai(env: Env, audioUrl: string, p: TranscribeParams, audioKey
   return res.json<SttResponse>();
 }
 
-/** Salva a transcrição de volta no bucket: transcripts/<nome-do-audio>/<nome>.txt|.json */
-async function saveOutputs(env: Env, audioKey: string, text: string, payload: unknown): Promise<string> {
+/** Único output por áudio: transcripts/<nome>/<nome>.txt (sem JSON no bucket). */
+async function saveTranscriptTxt(env: Env, audioKey: string, body: string): Promise<void> {
   const base = (audioKey.split("/").pop() ?? audioKey).replace(/\.[A-Za-z0-9]{1,5}$/, "");
-  const folder = `transcripts/${base}`;
-  await Promise.all([
-    env.AUDIO.put(`${folder}/${base}.txt`, text, {
-      httpMetadata: { contentType: "text/plain; charset=utf-8" },
-    }),
-    env.AUDIO.put(`${folder}/${base}.json`, JSON.stringify(payload, null, 2), {
-      httpMetadata: { contentType: "application/json; charset=utf-8" },
-    }),
-  ]);
-  return folder;
+  await env.AUDIO.put(`transcripts/${base}/${base}.txt`, body, {
+    httpMetadata: { contentType: "text/plain; charset=utf-8" },
+  });
+}
+
+interface EnrichedCid { suspicion: string; matches: TaxonomyMatch[] }
+interface EnrichedMed { substance: string; dosage: string | null; route: string | null; matches: TaxonomyMatch[] }
+
+/** Monta o .txt final: metadados + partes identificadas + medicações/CIDs + transcrição integral. */
+function renderTranscriptTxt(
+  env: Env,
+  meta: { audioKey?: string; language?: string; duration?: number | null; effort?: string },
+  ann: AnnotatedTranscript,
+  cid: EnrichedCid[],
+  meds: EnrichedMed[]
+): string {
+  const dur = meta.duration ? `${Math.round(meta.duration / 60)} min (${Math.round(meta.duration)} s)` : "—";
+  const fmt = (ms: TaxonomyMatch[]) =>
+    ms.length ? ms.map((m) => `${m.code ? m.code + " " : ""}${m.name} (${m.score})`).join("; ") : "sem correspondência";
+  return (
+    `TRANSCRIÇÃO NORMALIZADA\n` +
+    `=======================\n` +
+    `Áudio: ${meta.audioKey ?? "—"}\n` +
+    `Idioma: ${meta.language ?? env.DEFAULT_LANGUAGE} | Duração: ${dur}\n` +
+    `STT: grok-stt (diarizado) | Normalização: ${env.GROK_MODEL} (reasoning: ${meta.effort ?? env.REASONING_EFFORT})\n` +
+    `Profissional: ${ann.doctor_name ?? "não identificado"}\n` +
+    `Paciente: ${ann.patient_name ?? "não identificado"}\n` +
+    `\nMEDICAÇÕES CITADAS (DCB):\n` +
+    (meds.length
+      ? meds.map((m) => `- ${m.substance}${m.dosage ? " " + m.dosage : ""}${m.route ? " (" + m.route + ")" : ""} → ${fmt(m.matches)}`).join("\n")
+      : "- nenhuma") +
+    `\n\nCIDs POSSÍVEIS (CID-10 DATASUS):\n` +
+    (cid.length ? cid.map((c) => `- ${c.suspicion} → ${fmt(c.matches)}`).join("\n") : "- nenhum") +
+    `\n\n----------------------------------------\n\n` +
+    ann.normalized_text +
+    "\n"
+  );
 }
 
 async function processJob(env: Env, id: string, audioUrl: string, p: TranscribeParams, audioKey?: string): Promise<void> {
@@ -244,14 +271,19 @@ async function processJob(env: Env, id: string, audioUrl: string, p: TranscribeP
         ? segments.map((s) => `[${s.speaker}] ${s.text}`).join("\n")
         : raw.text ?? "";
 
-    // Etapa 2 do pipeline: normalização da transcrição (Grok 4.3). Persiste-se
-    // APENAS a versão normalizada; se a normalização falhar, mantém-se a bruta.
+    // Etapa 2: UMA chamada Grok 4.3 — transcrição normalizada integral com papéis
+    // ([Médico]/[Paciente]) + medicações citadas + CIDs possíveis. Persiste-se
+    // apenas a versão normalizada; se falhar, mantém-se a bruta.
     let text = rawText;
+    let txtBody = rawText;
     if (rawText.trim()) {
       try {
-        text = await normalizeTranscript(env, rawText);
+        const ann = await annotateTranscript(env, rawText);
+        text = ann.normalized_text;
+        const meta = { audioKey, language: raw.language ?? p.language, duration: raw.duration ?? null };
+        txtBody = await enrichAndPersistNote(env, id, ann, meta);
       } catch (err) {
-        console.error(`normalizeTranscript ${id}: ${err}`);
+        console.error(`annotateTranscript ${id}: ${err}`);
       }
     }
 
@@ -260,25 +292,7 @@ async function processJob(env: Env, id: string, audioUrl: string, p: TranscribeP
     )
       .bind(raw.duration ?? null, text, JSON.stringify(raw), id)
       .run();
-    if (audioKey) {
-      // sem timestamps/segments: apenas a transcrição normalizada + metadados
-      await saveOutputs(env, audioKey, text, {
-        id,
-        audio_key: audioKey,
-        language: raw.language ?? p.language,
-        duration_sec: raw.duration ?? null,
-        diarize: p.diarize,
-        filler_words: p.filler_words,
-        keyterms: p.keyterms,
-        model_stt: "grok-stt",
-        model_normalization: env.GROK_MODEL,
-        text,
-      });
-    }
-
-    // Etapa 3: estruturação clínica SOAP+BIRP sobre a transcrição normalizada.
-    // Falha aqui não derruba a transcrição — a nota tem status próprio.
-    await processClinical(env, id, text, audioKey);
+    if (audioKey) await saveTranscriptTxt(env, audioKey, txtBody);
   } catch (err) {
     await env.DB.prepare(
       `UPDATE transcriptions SET status='error', updated_at=datetime('now'), error=? WHERE id=?`
@@ -289,94 +303,38 @@ async function processJob(env: Env, id: string, audioUrl: string, p: TranscribeP
 }
 
 /**
- * Estruturação clínica (XAIMed): SOAP+BIRP via Grok 4.3 sobre a transcrição
- * normalizada + normalização CID-10 (DATASUS) e DCB (Anvisa) via D1 FTS5/fuzzy.
+ * Enriquecimento da nota (XAIMed): casa medicações → DCB e suspeitas → CID-10
+ * no D1 (FTS5/fuzzy), registra em clinical_notes e devolve o .txt final.
  */
-async function processClinical(
+async function enrichAndPersistNote(
   env: Env,
   transcriptionId: string,
-  normalizedText: string,
-  audioKey?: string,
-  reasoningEffort?: string
-): Promise<void> {
+  ann: AnnotatedTranscript,
+  meta: { audioKey?: string; language?: string; duration?: number | null; effort?: string }
+): Promise<string> {
+  const cid: EnrichedCid[] = await Promise.all(
+    ann.cid_candidates.map(async (c) => ({ ...c, matches: await matchCid(env.DB, c.suspicion) }))
+  );
+  const medications: EnrichedMed[] = await Promise.all(
+    ann.medication_candidates.map(async (m) => ({ ...m, matches: await matchDcb(env.DB, m.substance) }))
+  );
   const noteId = crypto.randomUUID();
   await env.DB.prepare(
-    `INSERT INTO clinical_notes (id, transcription_id, status, model, reasoning_effort)
-     VALUES (?, ?, 'processing', ?, ?)`
+    `INSERT INTO clinical_notes (id, transcription_id, status, model, reasoning_effort, doctor_name, patient_name, cid, medications)
+     VALUES (?, ?, 'done', ?, ?, ?, ?, ?, ?)`
   )
-    .bind(noteId, transcriptionId, env.GROK_MODEL, reasoningEffort ?? env.REASONING_EFFORT)
-    .run();
-  if (!normalizedText.trim()) {
-    // áudio sem fala: nota vazia, sem gastar chamada de LLM
-    await env.DB.prepare(
-      `UPDATE clinical_notes SET status='done', cid='[]', medications='[]' WHERE id=?`
-    ).bind(noteId).run();
-    return;
-  }
-  try {
-    const doc = await extractClinical(env, normalizedText, reasoningEffort);
-    const cid = await Promise.all(
-      doc.cid_candidates.map(async (c) => ({
-        ...c,
-        matches: await matchCid(env.DB, c.suspicion),
-      }))
-    );
-    const medications = await Promise.all(
-      doc.medication_candidates.map(async (m) => ({
-        ...m,
-        matches: await matchDcb(env.DB, m.substance),
-      }))
-    );
-    await env.DB.prepare(
-      `UPDATE clinical_notes SET status='done', doctor_name=?, patient_name=?, soap=?, birp=?, cid=?, medications=? WHERE id=?`
+    .bind(
+      noteId,
+      transcriptionId,
+      env.GROK_MODEL,
+      meta.effort ?? env.REASONING_EFFORT,
+      ann.doctor_name,
+      ann.patient_name,
+      JSON.stringify(cid),
+      JSON.stringify(medications)
     )
-      .bind(
-        doc.doctor_name,
-        doc.patient_name,
-        JSON.stringify(doc.soap),
-        JSON.stringify(doc.birp),
-        JSON.stringify(cid),
-        JSON.stringify(medications),
-        noteId
-      )
-      .run();
-    if (audioKey) {
-      const base = (audioKey.split("/").pop() ?? audioKey).replace(/\.[A-Za-z0-9]{1,5}$/, "");
-      const header =
-        `Paciente: ${doc.patient_name ?? "—"}\nMédico(a): ${doc.doctor_name ?? "—"}\n` +
-        `Modelo: ${env.GROK_MODEL} (reasoning: ${reasoningEffort ?? env.REASONING_EFFORT})\nNota: ${noteId}\n`;
-      const fmtMatches = (ms: { code: string; name: string; score: number }[]) =>
-        ms.length ? ms.map((m) => `${m.code ? m.code + " " : ""}${m.name} (${m.score})`).join("; ") : "sem correspondência";
-      const soapTxt =
-        `NOTA SOAP\n${header}\n` +
-        `S — Subjetivo:\n${doc.soap.subjective || "—"}\n\n` +
-        `O — Objetivo:\n${doc.soap.objective || "—"}\n\n` +
-        `A — Avaliação:\n${doc.soap.assessment || "—"}\n\n` +
-        `P — Plano:\n${doc.soap.plan || "—"}\n\n` +
-        `Suspeitas diagnósticas (CID-10):\n` +
-        (cid.length ? cid.map((c) => `- ${c.suspicion} → ${fmtMatches(c.matches)}`).join("\n") : "- nenhuma declarada") +
-        `\n\nMedicações (DCB):\n` +
-        (medications.length
-          ? medications.map((m) => `- ${m.substance}${m.dosage ? " " + m.dosage : ""}${m.route ? " (" + m.route + ")" : ""} → ${fmtMatches(m.matches)}`).join("\n")
-          : "- nenhuma declarada") +
-        "\n";
-      const birpTxt =
-        `NOTA BIRP\n${header}\n` +
-        `B — Comportamento:\n${doc.birp.behavior || "—"}\n\n` +
-        `I — Intervenção:\n${doc.birp.intervention || "—"}\n\n` +
-        `R — Resposta:\n${doc.birp.response || "—"}\n\n` +
-        `P — Plano:\n${doc.birp.plan || "—"}\n`;
-      const putTxt = (name: string, body: string) =>
-        env.AUDIO.put(`transcripts/${base}/${base}.${name}.txt`, body, {
-          httpMetadata: { contentType: "text/plain; charset=utf-8" },
-        });
-      await Promise.all([putTxt("soap", soapTxt), putTxt("birp", birpTxt)]);
-    }
-  } catch (err) {
-    await env.DB.prepare(`UPDATE clinical_notes SET status='error', error=? WHERE id=?`)
-      .bind(String(err).slice(0, 2000), noteId)
-      .run();
-  }
+    .run();
+  return renderTranscriptTxt(env, meta, ann, cid, medications);
 }
 
 function authorized(req: Request, env: Env): boolean {
@@ -478,13 +436,9 @@ export default {
         if (row.status !== "done" || !row.text) return json({ error: `transcrição em status '${row.status}'` }, 409);
         const b = await request.json<any>().catch(() => ({}));
         await env.QUEUE.send({
-          clinical: {
-            transcriptionId: row.id,
-            reasoning_effort: b?.reasoning_effort ?? null,
-            renormalize: b?.renormalize === true, // normaliza a transcrição antes do SOAP/BIRP
-          },
+          clinical: { transcriptionId: row.id, reasoning_effort: b?.reasoning_effort ?? null },
         });
-        return json({ transcription_id: row.id, status: "processing", renormalize: b?.renormalize === true }, 202);
+        return json({ transcription_id: row.id, status: "processing" }, 202);
       }
 
       // 3c) Busca nas taxonomias (debug/validação)
@@ -514,38 +468,32 @@ export default {
   /**
    * Consumer da fila xai-stt-events (R2 Event Notifications).
    * Todo objeto de áudio criado no bucket dispara transcrição automática;
-   * o resultado é salvo em transcripts/<nome>/<nome>.txt|.json e no D1.
+   * o resultado é salvo em transcripts/<nome>/<nome>.txt e no D1.
    */
   async queue(batch: MessageBatch<any>, env: Env): Promise<void> {
     const AUDIO_EXT = /\.(wav|mp3|ogg|opus|flac|aac|mp4|m4a|mkv|pcm|ulaw|alaw)$/i;
     for (const msg of batch.messages) {
-      // reprocessamento clínico vindo de POST /v1/normalize/:id
+      // reprocessamento vindo de POST /v1/normalize/:id — refaz a anotação
+      // (normalização integral + papéis + medicações/CIDs) sobre o texto salvo
       if (msg.body?.clinical) {
-        const { transcriptionId, reasoning_effort, renormalize } = msg.body.clinical;
+        const { transcriptionId, reasoning_effort } = msg.body.clinical;
         try {
           const row = await env.DB.prepare(
             `SELECT text, audio_key, language, duration_sec FROM transcriptions WHERE id=?`
           ).bind(transcriptionId).first<any>();
           if (row?.text) {
-            let text: string = row.text;
-            if (renormalize) {
-              // backfill: normaliza transcrições criadas antes da camada clínica
-              text = await normalizeTranscript(env, row.text);
-              await env.DB.prepare(
-                `UPDATE transcriptions SET text=?, updated_at=datetime('now') WHERE id=?`
-              ).bind(text, transcriptionId).run();
-              if (row.audio_key) {
-                await saveOutputs(env, row.audio_key, text, {
-                  id: transcriptionId,
-                  audio_key: row.audio_key,
-                  language: row.language,
-                  duration_sec: row.duration_sec,
-                  model_normalization: env.GROK_MODEL,
-                  text,
-                });
-              }
-            }
-            await processClinical(env, transcriptionId, text, row.audio_key ?? undefined, reasoning_effort ?? undefined);
+            const ann = await annotateTranscript(env, row.text, reasoning_effort ?? undefined);
+            await env.DB.prepare(
+              `UPDATE transcriptions SET text=?, updated_at=datetime('now') WHERE id=?`
+            ).bind(ann.normalized_text, transcriptionId).run();
+            const meta = {
+              audioKey: row.audio_key ?? undefined,
+              language: row.language,
+              duration: row.duration_sec,
+              effort: reasoning_effort ?? undefined,
+            };
+            const txtBody = await enrichAndPersistNote(env, transcriptionId, ann, meta);
+            if (row.audio_key) await saveTranscriptTxt(env, row.audio_key, txtBody);
           }
           msg.ack();
         } catch (err) {

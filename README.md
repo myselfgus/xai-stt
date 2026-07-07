@@ -48,11 +48,17 @@ Fluxo fixo do pipeline: **STT → normalização da transcrição → estrutura�
    suspeitas → **CID-10 DATASUS** (14.233 códigos) e substâncias → **DCB/Anvisa** (5.805).
    Seed: `python3 scripts/seed_taxonomies.py` + `wrangler d1 execute` (lotes em `scripts/seed/`).
 
-Saídas por áudio: `transcripts/<nome>/<nome>.txt` (normalizada), `<nome>.json` (segments/words),
-`<nome>.soap.json` (SOAP+BIRP+códigos) e tabelas `transcriptions`/`clinical_notes` no D1.
+Saídas por áudio em `transcripts/<nome>/`:
+- `<nome>.txt` — transcrição **normalizada** (única persistida; a bruta fica em `raw` no D1)
+- `<nome>.json` — texto normalizado + segments/words com timestamps
+- `<nome>.soap.json` — SOAP + cid_candidates (códigos CID-10) + medicamentos (DCB)
+- `<nome>.birp.json` — BIRP (arquivo separado)
+- D1: `transcriptions` (texto normalizado) e `clinical_notes` (SOAP/BIRP/CID/meds em JSON)
 
 Endpoints adicionais:
-- `POST /v1/normalize/:transcriptionId` — reprocessa a etapa clínica (body: `{reasoning_effort?}`)
+- `POST /v1/normalize/:transcriptionId` — reprocessa a etapa clínica
+  (body: `{reasoning_effort?, renormalize?}`; `renormalize:true` também re-normaliza a
+  transcrição — usado no backfill de transcrições antigas)
 - `GET /v1/transcriptions/:id` — inclui a nota clínica (`clinical`)
 - `GET /v1/taxonomies/search?type=cid|dcb&q=...` — debug das buscas
 

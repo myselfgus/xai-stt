@@ -339,26 +339,23 @@ async function processClinical(
       .run();
     if (audioKey) {
       const base = (audioKey.split("/").pop() ?? audioKey).replace(/\.[A-Za-z0-9]{1,5}$/, "");
-      await env.AUDIO.put(
-        `transcripts/${base}/${base}.soap.json`,
-        JSON.stringify(
-          {
-            id: noteId,
-            transcription_id: transcriptionId,
-            model: env.GROK_MODEL,
-            reasoning_effort: reasoningEffort ?? env.REASONING_EFFORT,
-            doctor_name: doc.doctor_name,
-            patient_name: doc.patient_name,
-            soap: doc.soap,
-            birp: doc.birp,
-            cid,
-            medications,
-          },
-          null,
-          2
-        ),
-        { httpMetadata: { contentType: "application/json; charset=utf-8" } }
-      );
+      const meta = {
+        id: noteId,
+        transcription_id: transcriptionId,
+        model: env.GROK_MODEL,
+        reasoning_effort: reasoningEffort ?? env.REASONING_EFFORT,
+        doctor_name: doc.doctor_name,
+        patient_name: doc.patient_name,
+      };
+      const putJson = (name: string, body: unknown) =>
+        env.AUDIO.put(`transcripts/${base}/${base}.${name}.json`, JSON.stringify(body, null, 2), {
+          httpMetadata: { contentType: "application/json; charset=utf-8" },
+        });
+      // SOAP e BIRP em arquivos separados
+      await Promise.all([
+        putJson("soap", { ...meta, soap: doc.soap, cid, medications }),
+        putJson("birp", { ...meta, birp: doc.birp }),
+      ]);
     }
   } catch (err) {
     await env.DB.prepare(`UPDATE clinical_notes SET status='error', error=? WHERE id=?`)
@@ -466,9 +463,13 @@ export default {
         if (row.status !== "done" || !row.text) return json({ error: `transcrição em status '${row.status}'` }, 409);
         const b = await request.json<any>().catch(() => ({}));
         await env.QUEUE.send({
-          clinical: { transcriptionId: row.id, reasoning_effort: b?.reasoning_effort ?? null },
+          clinical: {
+            transcriptionId: row.id,
+            reasoning_effort: b?.reasoning_effort ?? null,
+            renormalize: b?.renormalize === true, // normaliza a transcrição antes do SOAP/BIRP
+          },
         });
-        return json({ transcription_id: row.id, status: "processing" }, 202);
+        return json({ transcription_id: row.id, status: "processing", renormalize: b?.renormalize === true }, 202);
       }
 
       // 3c) Busca nas taxonomias (debug/validação)
@@ -505,13 +506,31 @@ export default {
     for (const msg of batch.messages) {
       // reprocessamento clínico vindo de POST /v1/normalize/:id
       if (msg.body?.clinical) {
-        const { transcriptionId, reasoning_effort } = msg.body.clinical;
+        const { transcriptionId, reasoning_effort, renormalize } = msg.body.clinical;
         try {
           const row = await env.DB.prepare(
-            `SELECT text, audio_key FROM transcriptions WHERE id=?`
+            `SELECT text, segments, audio_key, language, duration_sec FROM transcriptions WHERE id=?`
           ).bind(transcriptionId).first<any>();
           if (row?.text) {
-            await processClinical(env, transcriptionId, row.text, row.audio_key ?? undefined, reasoning_effort ?? undefined);
+            let text: string = row.text;
+            if (renormalize) {
+              // backfill: normaliza transcrições criadas antes da camada clínica
+              text = await normalizeTranscript(env, row.text);
+              await env.DB.prepare(
+                `UPDATE transcriptions SET text=?, updated_at=datetime('now') WHERE id=?`
+              ).bind(text, transcriptionId).run();
+              if (row.audio_key) {
+                await saveOutputs(env, row.audio_key, text, {
+                  id: transcriptionId,
+                  audio_key: row.audio_key,
+                  language: row.language,
+                  duration_sec: row.duration_sec,
+                  text,
+                  segments: row.segments ? JSON.parse(row.segments) : [],
+                });
+              }
+            }
+            await processClinical(env, transcriptionId, text, row.audio_key ?? undefined, reasoning_effort ?? undefined);
           }
           msg.ack();
         } catch (err) {

@@ -9,6 +9,9 @@
  *  3. GET  /v1/transcriptions/:id → resultado persistido no D1 (texto + segmentos diarizados)
  */
 
+import { normalizeTranscript, extractClinical } from "./clinical";
+import { matchCid, matchDcb } from "./taxonomy";
+
 export interface Env {
   AUDIO: R2Bucket;
   DB: D1Database;
@@ -17,6 +20,9 @@ export interface Env {
   GATEWAY_ID: string;
   BUCKET_NAME: string;
   DEFAULT_LANGUAGE: string;
+  GROK_MODEL: string;
+  REASONING_EFFORT: string;
+  MAX_COMPLETION_TOKENS: string;
   // secrets
   XAI_API_KEY: string;
   AIG_TOKEN: string;
@@ -233,10 +239,20 @@ async function processJob(env: Env, id: string, audioUrl: string, p: TranscribeP
     } else if (p.diarize && raw.words?.length) {
       segments = reconstruct(raw.words, p.speaker_prefix);
     }
-    const text =
+    const rawText =
       segments.length > 0
         ? segments.map((s) => `[${s.speaker}] ${s.text}`).join("\n")
         : raw.text ?? "";
+
+    // Etapa 2 do pipeline: normalização da transcrição (Grok 4.3). Persiste-se
+    // APENAS a versão normalizada; se a normalização falhar, mantém-se a bruta.
+    let text = rawText;
+    try {
+      text = await normalizeTranscript(env, rawText);
+    } catch (err) {
+      console.error(`normalizeTranscript ${id}: ${err}`);
+    }
+
     await env.DB.prepare(
       `UPDATE transcriptions SET status='done', updated_at=datetime('now'), duration_sec=?, text=?, segments=?, raw=? WHERE id=?`
     )
@@ -254,11 +270,90 @@ async function processJob(env: Env, id: string, audioUrl: string, p: TranscribeP
         channels: raw.channels ?? null,
       });
     }
+
+    // Etapa 3: estruturação clínica SOAP+BIRP sobre a transcrição normalizada.
+    // Falha aqui não derruba a transcrição — a nota tem status próprio.
+    await processClinical(env, id, text, audioKey);
   } catch (err) {
     await env.DB.prepare(
       `UPDATE transcriptions SET status='error', updated_at=datetime('now'), error=? WHERE id=?`
     )
       .bind(String(err).slice(0, 2000), id)
+      .run();
+  }
+}
+
+/**
+ * Estruturação clínica (XAIMed): SOAP+BIRP via Grok 4.3 sobre a transcrição
+ * normalizada + normalização CID-10 (DATASUS) e DCB (Anvisa) via D1 FTS5/fuzzy.
+ */
+async function processClinical(
+  env: Env,
+  transcriptionId: string,
+  normalizedText: string,
+  audioKey?: string,
+  reasoningEffort?: string
+): Promise<void> {
+  const noteId = crypto.randomUUID();
+  await env.DB.prepare(
+    `INSERT INTO clinical_notes (id, transcription_id, status, model, reasoning_effort)
+     VALUES (?, ?, 'processing', ?, ?)`
+  )
+    .bind(noteId, transcriptionId, env.GROK_MODEL, reasoningEffort ?? env.REASONING_EFFORT)
+    .run();
+  try {
+    const doc = await extractClinical(env, normalizedText, reasoningEffort);
+    const cid = await Promise.all(
+      doc.cid_candidates.map(async (c) => ({
+        ...c,
+        matches: await matchCid(env.DB, c.suspicion),
+      }))
+    );
+    const medications = await Promise.all(
+      doc.medication_candidates.map(async (m) => ({
+        ...m,
+        matches: await matchDcb(env.DB, m.substance),
+      }))
+    );
+    await env.DB.prepare(
+      `UPDATE clinical_notes SET status='done', doctor_name=?, patient_name=?, soap=?, birp=?, cid=?, medications=? WHERE id=?`
+    )
+      .bind(
+        doc.doctor_name,
+        doc.patient_name,
+        JSON.stringify(doc.soap),
+        JSON.stringify(doc.birp),
+        JSON.stringify(cid),
+        JSON.stringify(medications),
+        noteId
+      )
+      .run();
+    if (audioKey) {
+      const base = (audioKey.split("/").pop() ?? audioKey).replace(/\.[A-Za-z0-9]{1,5}$/, "");
+      await env.AUDIO.put(
+        `transcripts/${base}/${base}.soap.json`,
+        JSON.stringify(
+          {
+            id: noteId,
+            transcription_id: transcriptionId,
+            model: env.GROK_MODEL,
+            reasoning_effort: reasoningEffort ?? env.REASONING_EFFORT,
+            doctor_name: doc.doctor_name,
+            patient_name: doc.patient_name,
+            soap: doc.soap,
+            birp: doc.birp,
+            cid,
+            medications,
+          },
+          null,
+          2
+        ),
+        { httpMetadata: { contentType: "application/json; charset=utf-8" } }
+      );
+    }
+  } catch (err) {
+    await env.DB.prepare(`UPDATE clinical_notes SET status='error', error=? WHERE id=?`)
+      .bind(String(err).slice(0, 2000), noteId)
       .run();
   }
 }
@@ -341,12 +436,39 @@ export default {
         return json({ id, status: "processing", poll: `/v1/transcriptions/${id}` }, 202);
       }
 
-      // 3) Consultar transcrição
+      // 3) Consultar transcrição (inclui a nota clínica mais recente)
       const m = path.match(/^\/v1\/transcriptions\/([0-9a-f-]{36})$/);
       if (m && request.method === "GET") {
         const row = await env.DB.prepare(`SELECT * FROM transcriptions WHERE id=?`).bind(m[1]).first();
         if (!row) return json({ error: "não encontrada" }, 404);
-        return json(present(row, url.searchParams.get("raw") === "true"));
+        const note = await env.DB.prepare(
+          `SELECT * FROM clinical_notes WHERE transcription_id=? ORDER BY created_at DESC LIMIT 1`
+        ).bind(m[1]).first();
+        return json({ ...present(row, url.searchParams.get("raw") === "true"), clinical: presentNote(note) });
+      }
+
+      // 3b) Reprocessar estruturação clínica sob demanda
+      const mn = path.match(/^\/v1\/normalize\/([0-9a-f-]{36})$/);
+      if (mn && request.method === "POST") {
+        const row = await env.DB.prepare(
+          `SELECT id, status, text, audio_key FROM transcriptions WHERE id=?`
+        ).bind(mn[1]).first<any>();
+        if (!row) return json({ error: "transcrição não encontrada" }, 404);
+        if (row.status !== "done" || !row.text) return json({ error: `transcrição em status '${row.status}'` }, 409);
+        const b = await request.json<any>().catch(() => ({}));
+        await env.QUEUE.send({
+          clinical: { transcriptionId: row.id, reasoning_effort: b?.reasoning_effort ?? null },
+        });
+        return json({ transcription_id: row.id, status: "processing" }, 202);
+      }
+
+      // 3c) Busca nas taxonomias (debug/validação)
+      if (path === "/v1/taxonomies/search" && request.method === "GET") {
+        const q = url.searchParams.get("q") ?? "";
+        const type = url.searchParams.get("type") ?? "cid";
+        if (!q) return json({ error: "parâmetro q obrigatório" }, 400);
+        const matches = type === "dcb" ? await matchDcb(env.DB, q, 5) : await matchCid(env.DB, q, 5);
+        return json({ type, q, matches });
       }
 
       // Listagem
@@ -372,6 +494,23 @@ export default {
   async queue(batch: MessageBatch<any>, env: Env): Promise<void> {
     const AUDIO_EXT = /\.(wav|mp3|ogg|opus|flac|aac|mp4|m4a|mkv|pcm|ulaw|alaw)$/i;
     for (const msg of batch.messages) {
+      // reprocessamento clínico vindo de POST /v1/normalize/:id
+      if (msg.body?.clinical) {
+        const { transcriptionId, reasoning_effort } = msg.body.clinical;
+        try {
+          const row = await env.DB.prepare(
+            `SELECT text, audio_key FROM transcriptions WHERE id=?`
+          ).bind(transcriptionId).first<any>();
+          if (row?.text) {
+            await processClinical(env, transcriptionId, row.text, row.audio_key ?? undefined, reasoning_effort ?? undefined);
+          }
+          msg.ack();
+        } catch (err) {
+          console.error(`queue clinical ${transcriptionId}: ${err}`);
+          msg.retry({ delaySeconds: 30 });
+        }
+        continue;
+      }
       // mensagem de job vinda de POST /v1/transcriptions (assíncrono)
       if (msg.body?.job) {
         const { id, key, url, params } = msg.body.job;
@@ -438,5 +577,23 @@ function present(row: any, includeRaw = false): any {
     segments: row.segments ? JSON.parse(row.segments) : null,
     error: row.error,
     ...(includeRaw && row.raw ? { raw: JSON.parse(row.raw) } : {}),
+  };
+}
+
+function presentNote(note: any): any {
+  if (!note) return null;
+  return {
+    id: note.id,
+    status: note.status,
+    created_at: note.created_at,
+    model: note.model,
+    reasoning_effort: note.reasoning_effort,
+    doctor_name: note.doctor_name,
+    patient_name: note.patient_name,
+    soap: note.soap ? JSON.parse(note.soap) : null,
+    birp: note.birp ? JSON.parse(note.birp) : null,
+    cid: note.cid ? JSON.parse(note.cid) : null,
+    medications: note.medications ? JSON.parse(note.medications) : null,
+    error: note.error,
   };
 }

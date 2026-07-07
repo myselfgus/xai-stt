@@ -8,7 +8,10 @@
     "CF_ACCOUNT_ID": "1a481f7cdb7027c30174a692c89cbda1",
     "GATEWAY_ID": "voither",
     "BUCKET_NAME": "xai-stt-audio",
-    "DEFAULT_LANGUAGE": "pt"
+    "DEFAULT_LANGUAGE": "pt",
+    "GROK_MODEL": "grok-4.3",
+    "REASONING_EFFORT": "high",
+    "MAX_COMPLETION_TOKENS": "16384"
   },
   "r2_buckets": [
     { "binding": "AUDIO", "bucket_name": "xai-stt-audio" }

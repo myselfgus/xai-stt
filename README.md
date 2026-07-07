@@ -33,6 +33,29 @@ Notas de robustez:
   sem passar pela RAM.
 - Presigned GET com validade de 6 h; nomes de arquivo com espaços/acentos suportados (SigV4 manual).
 
+## Camada clínica (XAIMed): normalização + SOAP/BIRP + CID-10/DCB
+
+Fluxo fixo do pipeline: **STT → normalização da transcrição → estruturação clínica**.
+
+1. **Normalização da transcrição** (Grok 4.3, effort `low`): corrige erros fonéticos do STT,
+   fármacos e terminologia, ITN — preservando `[Locutor N]` e paralinguagem. **Só a transcrição
+   normalizada é persistida** (`.txt` e `text` no D1); o JSON bruto da xAI fica em `raw`.
+2. **Estruturação clínica** (Grok 4.3, effort `high`, structured outputs `strict`): SOAP +
+   BIRP + `cid_candidates` + `medication_candidates` (prompt STCO com guardrail anti-alucinação:
+   ausente → null, nunca inventa dosagens/diagnósticos). Sem temperature/penalties/stop
+   (Grok 4.3 reasoning rejeita com 400); usa `max_completion_tokens`.
+3. **Normalização taxonômica** no D1 (FTS5/BM25 + fuzzy wRatio em TS, [src/taxonomy.ts](src/taxonomy.ts)):
+   suspeitas → **CID-10 DATASUS** (14.233 códigos) e substâncias → **DCB/Anvisa** (5.805).
+   Seed: `python3 scripts/seed_taxonomies.py` + `wrangler d1 execute` (lotes em `scripts/seed/`).
+
+Saídas por áudio: `transcripts/<nome>/<nome>.txt` (normalizada), `<nome>.json` (segments/words),
+`<nome>.soap.json` (SOAP+BIRP+códigos) e tabelas `transcriptions`/`clinical_notes` no D1.
+
+Endpoints adicionais:
+- `POST /v1/normalize/:transcriptionId` — reprocessa a etapa clínica (body: `{reasoning_effort?}`)
+- `GET /v1/transcriptions/:id` — inclui a nota clínica (`clinical`)
+- `GET /v1/taxonomies/search?type=cid|dcb&q=...` — debug das buscas
+
 ## Fluxo
 
 O binário **nunca** passa pela RAM do Worker (limite de 128 MB): o áudio vai direto

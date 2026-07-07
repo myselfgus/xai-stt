@@ -16,3 +16,20 @@ CREATE TABLE IF NOT EXISTS transcriptions (
 );
 CREATE INDEX IF NOT EXISTS idx_transcriptions_created ON transcriptions(created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_transcriptions_status ON transcriptions(status);
+
+CREATE TABLE IF NOT EXISTS clinical_notes (
+  id TEXT PRIMARY KEY,
+  transcription_id TEXT NOT NULL,
+  created_at TEXT NOT NULL DEFAULT (datetime('now')),
+  status TEXT NOT NULL DEFAULT 'processing', -- processing | done | error
+  model TEXT,
+  reasoning_effort TEXT,
+  doctor_name TEXT,
+  patient_name TEXT,
+  soap TEXT,          -- JSON {subjective,objective,assessment,plan}
+  birp TEXT,          -- JSON {behavior,intervention,response,plan}
+  cid TEXT,           -- JSON [{suspicion, matches:[{code,name,score,method}]}]
+  medications TEXT,   -- JSON [{substance,dosage,route, matches:[...]}]
+  error TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_clinical_transcription ON clinical_notes(transcription_id);
